@@ -312,7 +312,7 @@ export function registerIpcHandlers(): void {
       return { ok: true, data: status }
     } catch (error) {
       logIpcError('agent:mcp-status', error)
-      return { ok: false, error: String(error) }
+      return { ok: false, error: error instanceof Error ? error.message : 'Could not load MCP servers.' }
     }
   })
 
@@ -322,7 +322,7 @@ export function registerIpcHandlers(): void {
       return { ok: true, data: result }
     } catch (error) {
       logIpcError('agent:mcp-connect', error)
-      return { ok: false, error: String(error) }
+      return { ok: false, error: error instanceof Error ? error.message : `Could not connect ${name}.` }
     }
   })
 
@@ -332,7 +332,7 @@ export function registerIpcHandlers(): void {
       return { ok: true, data: result }
     } catch (error) {
       logIpcError('agent:mcp-disconnect', error)
-      return { ok: false, error: String(error) }
+      return { ok: false, error: error instanceof Error ? error.message : `Could not disconnect ${name}.` }
     }
   })
 

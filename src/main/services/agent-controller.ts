@@ -3,7 +3,7 @@ import { BrowserWindow } from 'electron'
 import { realpathSync } from 'node:fs'
 import type { TextPartInput, FilePartInput } from '@opencode-ai/sdk/v2/client'
 import type { OpenCodeMajor } from '../../shared/opencode'
-import type { RuntimeClient, RuntimeSession } from './runtime-client'
+import type { RuntimeClient, RuntimeRequestOptions, RuntimeSession } from './runtime-client'
 import { buildSessionOwnerIndex, collectChildSessionTranscripts, dropSettledToolRequests, groupRequestsByOwner } from './child-session-hydration'
 import { runtimeManager, type RuntimeInfo } from './runtime-manager'
 import { EventBridge } from './event-bridge'
@@ -272,6 +272,7 @@ const IDLE_RUNTIME_CHECK_INTERVAL_MS = 60_000
 const DEFAULT_RUNTIME_IDLE_TIMEOUT_MS = 15 * 60_000
 const STALL_RECOVERY_TIMEOUT_MS = 10_000
 const STALL_RECOVERY_TOTAL_TIMEOUT_MS = 12_000
+const MCP_REQUEST_TIMEOUT_MS = 60_000
 
 export type StallRecoveryResult = 'recovered' | 'superseded' | 'blocked' | 'idle' | 'completed' | 'errored' | 'timeout'
 type SettledSessionStatus = 'idle' | 'blocked' | 'completed' | 'errored' | 'timeout'
@@ -1081,53 +1082,53 @@ class AgentController {
    * Get MCP server status for an agent's runtime.
    */
   async getMcpStatus(agentId: string): Promise<unknown> {
-    const handle = this.agents.get(agentId)
-    if (!handle) throw new Error(`Agent ${agentId} not found`)
-
-    const runtime = await this.ensureRuntimeForAgent(handle)
-    runtimeManager.touchRuntimeActivity(runtime.id)
-
-    const result = await runtime.client.mcp.status({
-      directory: handle.directory
-    })
-
-    return result.data
+    return this.requestMcp(agentId, (mcp, directory, options) => mcp.status({ directory }, options))
   }
 
   /**
    * Connect an MCP server by name.
    */
   async connectMcp(agentId: string, name: string): Promise<unknown> {
-    const handle = this.agents.get(agentId)
-    if (!handle) throw new Error(`Agent ${agentId} not found`)
-
-    const runtime = await this.ensureRuntimeForAgent(handle)
-    runtimeManager.touchRuntimeActivity(runtime.id)
-
-    const result = await runtime.client.mcp.connect({
-      name,
-      directory: handle.directory
-    })
-
-    return result.data
+    return this.requestMcp(agentId, (mcp, directory, options) => mcp.connect({ name, directory }, options))
   }
 
   /**
    * Disconnect an MCP server by name.
    */
   async disconnectMcp(agentId: string, name: string): Promise<unknown> {
+    return this.requestMcp(agentId, (mcp, directory, options) => mcp.disconnect({ name, directory }, options))
+  }
+
+  private async requestMcp(
+    agentId: string,
+    request: (mcp: RuntimeClient['mcp'], directory: string, options: RuntimeRequestOptions) => Promise<{ data?: unknown }>
+  ): Promise<unknown> {
     const handle = this.agents.get(agentId)
     if (!handle) throw new Error(`Agent ${agentId} not found`)
 
-    const runtime = await this.ensureRuntimeForAgent(handle)
-    runtimeManager.touchRuntimeActivity(runtime.id)
-
-    const result = await runtime.client.mcp.disconnect({
-      name,
-      directory: handle.directory
+    const controller = new AbortController()
+    const { signal } = controller
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timedOut = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const error = new Error('OpenCode timed out while waiting for an MCP response.')
+        controller.abort(error)
+        reject(error)
+      }, MCP_REQUEST_TIMEOUT_MS)
     })
+    const run = async () => {
+      const runtime = await this.ensureRuntimeForAgent(handle)
+      signal.throwIfAborted()
+      runtimeManager.touchRuntimeActivity(runtime.id)
+      const result = await request(runtime.client.mcp, handle.directory, { signal, throwOnError: true })
+      return result.data
+    }
 
-    return result.data
+    try {
+      return await Promise.race([run(), timedOut])
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   /**
