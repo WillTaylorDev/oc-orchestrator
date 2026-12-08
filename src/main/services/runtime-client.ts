@@ -7,6 +7,12 @@ export interface RuntimeRequestOptions {
   throwOnError?: boolean
 }
 
+export interface RuntimeMcpSignInOptions {
+  signal: AbortSignal
+  openBrowser: (url: string) => Promise<void>
+  keepAlive: () => void
+}
+
 type Input<F extends (...args: never[]) => unknown> = Parameters<F>[0]
 
 type Op<F extends (...args: never[]) => unknown, Data = unknown> = undefined extends Input<F>
@@ -45,7 +51,7 @@ export interface RuntimeMessageInfo {
 
 export type RuntimeToolPart = Omit<ToolPart, 'state'> & {
   state: { input: Record<string, unknown>; metadata?: Record<string, unknown> } & (
-    | { status: 'pending' | 'running'; raw?: string }
+    | { status: 'pending' | 'running'; raw?: string; output?: string }
     | { status: 'completed'; output: string; title?: string }
     | { status: 'error'; error: string }
   )
@@ -101,6 +107,7 @@ export interface RuntimeClient {
     status: Op<OpencodeClient['mcp']['status']>
     connect: Op<OpencodeClient['mcp']['connect']>
     disconnect: Op<OpencodeClient['mcp']['disconnect']>
+    signIn?: (input: { name: string; directory: string }, options: RuntimeMcpSignInOptions) => Promise<void>
   }
   tool: { ids: Op<OpencodeClient['tool']['ids']> }
   instance: { dispose: Op<OpencodeClient['instance']['dispose']> }

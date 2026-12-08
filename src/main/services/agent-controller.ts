@@ -1,8 +1,9 @@
+import { isSessionNotFoundError } from '@opencode/client'
 import { BrowserWindow } from 'electron'
 import { realpathSync } from 'node:fs'
 import type { TextPartInput, FilePartInput } from '@opencode-ai/sdk/v2/client'
-import type { OpenCodeMajor } from '../../shared/opencode'
-import type { RuntimeClient, RuntimeSession } from './runtime-client'
+import { openCodeEventFields, openCodeEventId, type OpenCodeMajor } from '../../shared/opencode'
+import type { RuntimeClient, RuntimeRequestOptions, RuntimeSession } from './runtime-client'
 import { buildSessionOwnerIndex, collectChildSessionTranscripts, dropSettledToolRequests, groupRequestsByOwner } from './child-session-hydration'
 import { runtimeManager, type RuntimeInfo } from './runtime-manager'
 import { EventBridge } from './event-bridge'
@@ -292,6 +293,7 @@ const IDLE_RUNTIME_CHECK_INTERVAL_MS = 60_000
 const DEFAULT_RUNTIME_IDLE_TIMEOUT_MS = 15 * 60_000
 const STALL_RECOVERY_TIMEOUT_MS = 10_000
 const STALL_RECOVERY_TOTAL_TIMEOUT_MS = 12_000
+const MCP_REQUEST_TIMEOUT_MS = 60_000
 
 export type StallRecoveryResult = 'recovered' | 'superseded' | 'blocked' | 'idle' | 'completed' | 'errored' | 'timeout'
 type SettledSessionStatus = 'idle' | 'blocked' | 'completed' | 'errored' | 'timeout'
@@ -1102,53 +1104,66 @@ class AgentController {
    * Get MCP server status for an agent's runtime.
    */
   async getMcpStatus(agentId: string): Promise<unknown> {
-    const handle = this.agents.get(agentId)
-    if (!handle) throw new Error(`Agent ${agentId} not found`)
-
-    const runtime = await this.ensureRuntimeForAgent(handle)
-    runtimeManager.touchRuntimeActivity(runtime.id)
-
-    const result = await runtime.client.mcp.status({
-      directory: handle.directory
-    })
-
-    return result.data
+    return this.requestMcp(agentId, (mcp, directory, options) => mcp.status({ directory }, options))
   }
 
   /**
    * Connect an MCP server by name.
    */
   async connectMcp(agentId: string, name: string): Promise<unknown> {
-    const handle = this.agents.get(agentId)
-    if (!handle) throw new Error(`Agent ${agentId} not found`)
-
-    const runtime = await this.ensureRuntimeForAgent(handle)
-    runtimeManager.touchRuntimeActivity(runtime.id)
-
-    const result = await runtime.client.mcp.connect({
-      name,
-      directory: handle.directory
-    })
-
-    return result.data
+    return this.requestMcp(agentId, (mcp, directory, options) => mcp.connect({ name, directory }, options))
   }
 
   /**
    * Disconnect an MCP server by name.
    */
   async disconnectMcp(agentId: string, name: string): Promise<unknown> {
+    return this.requestMcp(agentId, (mcp, directory, options) => mcp.disconnect({ name, directory }, options))
+  }
+
+  async signInMcp(agentId: string, name: string, signal: AbortSignal, openBrowser: (url: string) => Promise<void>): Promise<void> {
     const handle = this.agents.get(agentId)
     if (!handle) throw new Error(`Agent ${agentId} not found`)
 
     const runtime = await this.ensureRuntimeForAgent(handle)
-    runtimeManager.touchRuntimeActivity(runtime.id)
+    signal.throwIfAborted()
+    const { signIn } = runtime.client.mcp
+    if (!signIn) throw new Error('MCP sign-in in OCO requires OpenCode 2.')
+    const keepAlive = () => runtimeManager.touchRuntimeActivity(runtime.id)
+    keepAlive()
+    await signIn({ name, directory: handle.directory }, { signal, openBrowser, keepAlive })
+  }
 
-    const result = await runtime.client.mcp.disconnect({
-      name,
-      directory: handle.directory
+  private async requestMcp(
+    agentId: string,
+    request: (mcp: RuntimeClient['mcp'], directory: string, options: RuntimeRequestOptions) => Promise<{ data?: unknown }>
+  ): Promise<unknown> {
+    const handle = this.agents.get(agentId)
+    if (!handle) throw new Error(`Agent ${agentId} not found`)
+
+    const controller = new AbortController()
+    const { signal } = controller
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timedOut = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const error = new Error('OpenCode timed out while waiting for an MCP response.')
+        controller.abort(error)
+        reject(error)
+      }, MCP_REQUEST_TIMEOUT_MS)
     })
+    const run = async () => {
+      const runtime = await this.ensureRuntimeForAgent(handle)
+      signal.throwIfAborted()
+      runtimeManager.touchRuntimeActivity(runtime.id)
+      const result = await request(runtime.client.mcp, handle.directory, { signal, throwOnError: true })
+      return result.data
+    }
 
-    return result.data
+    try {
+      return await Promise.race([run(), timedOut])
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   /**
@@ -1782,7 +1797,20 @@ class AgentController {
       throw new Error('This session is no longer attached to the agent.')
     }
     const runtime = await this.ensureBridgeForDirectory(directory, options.runtimeMajor ?? (tracked ? tracked.runtimeMajor ?? 1 : undefined))
-    const session = runtime.major === 2 ? await this.getReleasedSession(runtime, sessionId) : undefined
+    let session: RuntimeSession | undefined
+    if (runtime.major === 2) {
+      try {
+        session = await this.getReleasedSession(runtime, sessionId)
+      } catch (error) {
+        if (options.runtimeMajor === 2 && tracked && (tracked.runtimeMajor ?? 1) === 1 && isSessionNotFoundError(error)) {
+          throw Object.assign(
+            new Error('OpenCode 2 has no migrated history for this session. The session is still on OpenCode 1.'),
+            { cause: error }
+          )
+        }
+        throw error
+      }
+    }
     const existing = findExisting()
     if (tracked && existing !== tracked) throw new Error('The fleet row changed while restoring this session. Try again.')
     if (existing && existing.directory !== directory &&
@@ -2033,21 +2061,22 @@ class AgentController {
   }
 
   private recordSessionActivity(event: { type: string; properties: unknown }, runtimeId: string): void {
-    const properties = event.properties as Record<string, unknown>
-    const info = properties.info as Record<string, unknown> | undefined
-    const nested = (properties.part as Record<string, unknown> | undefined) ?? info
-    const sessionId = (properties.sessionID ?? nested?.sessionID) as string | undefined
-    const ownerID = (info?.parentID ?? sessionId ?? info?.id) as string | undefined
+    const properties = openCodeEventFields(event.properties)
+    if (!properties) return
+    const info = openCodeEventFields(properties.info)
+    const nested = openCodeEventFields(properties.part) ?? info
+    const sessionId = openCodeEventId(properties.sessionID) ?? openCodeEventId(nested?.sessionID)
+    const parentSessionId = event.type.startsWith('session.') ? openCodeEventId(info?.parentID) : undefined
+    const infoId = openCodeEventId(info?.id)
+    const ownerID = parentSessionId ?? sessionId ?? infoId
     const owner = this.getAllAgents().find((agent) => agent.sessionId === ownerID)
     if (owner?.runtimeId && owner.runtimeId !== runtimeId) return
     if (event.type === 'session.created') {
-      const childSessionId = info?.id as string | undefined
-      const parentSessionId = info?.parentID as string | undefined
-      if (childSessionId && parentSessionId) this.sessionParents.set(childSessionId, parentSessionId)
+      if (infoId && parentSessionId) this.sessionParents.set(infoId, parentSessionId)
       return
     }
     if (event.type === 'session.idle' || event.type === 'session.status') {
-      const status = properties.status as Record<string, unknown> | undefined
+      const status = openCodeEventFields(properties.status)
       if (sessionId && (event.type === 'session.idle' || status?.type === 'idle')) {
         this.transientTurnsAwaitingIdle.delete(sessionId)
       }
@@ -2061,9 +2090,9 @@ class AgentController {
       this.syncModelFromUserMessage(sessionId, nested)
     }
     if (event.type === 'message.part.updated') {
-      const state = nested?.state as Record<string, unknown> | undefined
-      const metadata = state?.metadata as Record<string, unknown> | undefined
-      const childSessionId = metadata?.sessionId as string | undefined
+      const state = openCodeEventFields(nested?.state)
+      const metadata = openCodeEventFields(state?.metadata)
+      const childSessionId = openCodeEventId(metadata?.sessionId)
       if (childSessionId) this.sessionParents.set(childSessionId, sessionId)
     }
 
@@ -2195,7 +2224,7 @@ class AgentController {
       const result = await runtime.client.session.messages({
         sessionID: handle.sessionId,
         directory: handle.directory
-      })
+      }, { signal: AbortSignal.timeout(10_000) })
       let latest: Record<string, unknown> | undefined
       for (const entry of result.data ?? []) {
         const info = { ...entry.info }
