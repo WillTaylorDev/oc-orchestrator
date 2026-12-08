@@ -1,3 +1,4 @@
+import { isSessionNotFoundError } from '@opencode/client'
 import { BrowserWindow } from 'electron'
 import { realpathSync } from 'node:fs'
 import type { TextPartInput, FilePartInput } from '@opencode-ai/sdk/v2/client'
@@ -1768,7 +1769,20 @@ class AgentController {
       throw new Error('This session is no longer attached to the agent.')
     }
     const runtime = await this.ensureBridgeForDirectory(directory, options.runtimeMajor ?? (tracked ? tracked.runtimeMajor ?? 1 : undefined))
-    const session = runtime.major === 2 ? await this.getReleasedSession(runtime, sessionId) : undefined
+    let session: RuntimeSession | undefined
+    if (runtime.major === 2) {
+      try {
+        session = await this.getReleasedSession(runtime, sessionId)
+      } catch (error) {
+        if (options.runtimeMajor === 2 && tracked && (tracked.runtimeMajor ?? 1) === 1 && isSessionNotFoundError(error)) {
+          throw Object.assign(
+            new Error('OpenCode 2 has no migrated history for this session. The session is still on OpenCode 1.'),
+            { cause: error }
+          )
+        }
+        throw error
+      }
+    }
     const existing = findExisting()
     if (tracked && existing !== tracked) throw new Error('The fleet row changed while restoring this session. Try again.')
     if (existing && existing.directory !== directory &&

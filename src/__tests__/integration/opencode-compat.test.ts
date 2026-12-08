@@ -330,7 +330,8 @@ describe.skipIf(!process.env.OPENCODE_INTEGRATION)('OpenCode conversation compat
     )).toBe(true)
 
     const newer = await agentController.launchAgent({ directory, title: 'Created after the snapshot', runtimeMajor: 1 })
-    await expect(agentController.resumeAgent({ directory, sessionId: newer.sessionId, runtimeMajor: 2 })).rejects.toThrow()
+    await expect(agentController.resumeAgent({ directory, sessionId: newer.sessionId, runtimeMajor: 2, expectedAgentId: newer.id }))
+      .rejects.toThrow('OpenCode 2 has no migrated history for this session. The session is still on OpenCode 1.')
     expect(agentController.getAgent(newer.id)).toMatchObject({ sessionId: newer.sessionId, runtimeMajor: 1, runtimeId: source.id })
 
     await agentController.sendMessage(remaining.id, 'compat-stream')
