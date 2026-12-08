@@ -16,7 +16,7 @@ Desktop app for running and supervising 10+ concurrent [OpenCode](https://github
 - **Interrupt banner** — blocked and errored agents surface at the top for quick triage
 - **Session browser** lets you restore sessions removed from the fleet, including QuickStart sessions. Search by title, date, directory, or first prompt, and load older sessions.
 - **Model picker** — switch models on the fly per agent with provider selection
-- **MCP management** — view, connect, and disconnect MCP servers per agent
+- **MCP management** — view, connect, and disconnect MCP servers per agent. Sign in to OAuth servers with OpenCode 2.
 - **`/new`** — reset an agent's conversation and branch without leaving the fleet table
 - **`/model`** — switch models on the fly per agent
 - **Auto PR** supports one click PR creation and editable links. Agents can set the session's PR link by writing `Set OCO PR Link for this session to PR_URL`
@@ -187,7 +187,7 @@ Every request except `GET /health` requires `Authorization: Bearer <token>` wher
 | Method | Path | Body | Returns |
 |--------|------|------|---------|
 | `GET` | `/health` | — | `{ ok, version, pid }` |
-| `POST` | `/sessions` | `{ dir, prompt?, model?, modelVariant?, runtimeMajor?, title?, resume?, folderId? }` | `{ agentId, sessionId, runtimeUrl, directory, folderId, leaseId, leaseExpiresAt }` |
+| `POST` | `/sessions` | `{ dir, prompt?, model?, modelVariant?, runtimeMajor?, title?, resume?, folderId? }` | `{ agentId, sessionId, runtimeUrl, directory, folderId, leaseId, leaseExpiresAt, initialPromptError? }` |
 | `GET` | `/sessions` | — | `{ sessions: [{ agentId, sessionId, directory, title, folderId }] }` |
 | `GET` | `/folders` | — | `{ folders: [{ id, name, sortOrder }] }` |
 | `POST` | `/folders` | `{ name }` | `{ id, name, sortOrder }` (201) |
@@ -205,6 +205,8 @@ Every request except `GET /health` requires `Authorization: Bearer <token>` wher
 `POST /sessions` requires `dir` to be a git repository — non-git paths are rejected with `400 not_a_git_repo`. The directory is normalized to its canonical repo root before any agent or project work happens, and that canonical root is what gets returned in the response (and is what you should pass to `opencode attach --dir`).
 
 Set `runtimeMajor` to `1` or `2`. If you omit it, OCO uses the tracked row's version on resume and the General Settings default for new sessions. Pass `runtimeMajor: 2` with `resume` to switch a tracked session to its migrated copy.
+
+Check `initialPromptError` even when `POST /sessions` succeeds. If present, the session was created but OCO couldn't confirm the initial prompt submission. Attach to the returned session and check its transcript before sending the prompt again. Creating another session or automatically resending may duplicate work.
 
 Combining `resume` with `prompt`, `model`, or `modelVariant` returns `400 bad_request`. To resume and then send a message, call `POST /sessions { dir, resume }` followed by `POST /sessions/:sessionId/prompt { text }`.
 

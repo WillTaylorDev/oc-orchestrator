@@ -1,7 +1,7 @@
-import { ipcMain, dialog, shell, BrowserWindow } from 'electron'
+import { ipcMain, dialog, shell, BrowserWindow, type WebContents } from 'electron'
 import { execFile } from 'child_process'
 import os from 'os'
-import { agentController, type AgentHandle } from './services/agent-controller'
+import { agentController, LaunchRetryableError, type AgentHandle } from './services/agent-controller'
 import { runtimeManager } from './services/runtime-manager'
 import { workspaceManager, FileWriteConflictError } from './services/workspace-manager'
 import { database } from './services/database'
@@ -128,11 +128,12 @@ export function registerIpcHandlers(): void {
       const handle = await agentController.launchAgent(options)
       return {
         ok: true,
-        data: toAgentPayload(handle)
+        data: toAgentPayload(handle),
+        initialPromptError: handle.initialPromptError
       }
     } catch (error) {
       logIpcError('agent:launch', error)
-      return { ok: false, error: String(error) }
+      return { ok: false, error: String(error), retryable: error instanceof LaunchRetryableError }
     }
   })
 
@@ -336,6 +337,49 @@ export function registerIpcHandlers(): void {
     }
   })
 
+  const mcpSignIns = new WeakMap<WebContents, { controller: AbortController; finished: Promise<unknown> }>()
+  ipcMain.handle('agent:mcp-sign-in', ({ sender }, agentId: string, name: string) => {
+    const previous = mcpSignIns.get(sender)
+    if (previous && !previous.controller.signal.aborted) {
+      return { ok: false, error: 'An MCP sign-in is already in progress.' }
+    }
+    const controller = new AbortController()
+    const cancel = () => controller.abort()
+    sender.once('destroyed', cancel)
+    // The previous attempt may still be releasing a fixed OAuth callback port.
+    const finished = Promise.resolve(previous?.finished).then(async () => {
+      try {
+        controller.signal.throwIfAborted()
+        await agentController.signInMcp(agentId, name, controller.signal, async (url) => {
+          const parsed = URL.parse(url)
+          if (!parsed || (parsed.protocol !== 'https:' && parsed.protocol !== 'http:')) {
+            throw new Error('OpenCode returned an invalid sign-in link.')
+          }
+          await shell.openExternal(parsed.href).catch(() => {
+            throw new Error('Could not open the browser for MCP sign-in.')
+          })
+        })
+        return { ok: true }
+      } catch (error) {
+        if (!controller.signal.aborted) logIpcError('agent:mcp-sign-in', undefined, { agentId, name })
+        const message = error && typeof error === 'object' && 'message' in error && typeof error.message === 'string'
+          ? error.message
+          : `Could not sign in to ${name}.`
+        return { ok: false, error: message }
+      } finally {
+        sender.removeListener('destroyed', cancel)
+        if (mcpSignIns.get(sender)?.controller === controller) mcpSignIns.delete(sender)
+      }
+    })
+    mcpSignIns.set(sender, { controller, finished })
+    return finished
+  })
+
+  ipcMain.handle('agent:mcp-cancel-sign-in', ({ sender }) => {
+    mcpSignIns.get(sender)?.controller.abort()
+    return { ok: true }
+  })
+
   ipcMain.handle('agent:compact', async (_event, agentId: string) => {
     console.log('[IPC] agent:compact called', { agentId })
     try {
@@ -466,7 +510,7 @@ export function registerIpcHandlers(): void {
       }
     } catch (error) {
       logIpcError('session:import', error)
-      return { ok: false, error: String(error) }
+      return { ok: false, error: String(error), retryable: error instanceof LaunchRetryableError }
     }
   })
 
@@ -672,7 +716,7 @@ export function registerIpcHandlers(): void {
     taskSlug: string
   }) => {
     try {
-      const result = workspaceManager.createWorktree(options.repoRoot, options.projectSlug, options.taskSlug)
+      const result = await workspaceManager.createWorktree(options.repoRoot, options.projectSlug, options.taskSlug)
       return { ok: true, data: result }
     } catch (error) {
       logIpcError('workspace:create', error)
@@ -687,7 +731,7 @@ export function registerIpcHandlers(): void {
     baseRef?: string
   }) => {
     try {
-      const result = workspaceManager.createFreshWorktree(options.repoRoot, options.projectSlug, options.taskSlug, options.baseRef)
+      const result = await workspaceManager.createFreshWorktree(options.repoRoot, options.projectSlug, options.taskSlug, options.baseRef)
       return { ok: true, data: result }
     } catch (error) {
       logIpcError('workspace:create-fresh', error)
@@ -697,7 +741,7 @@ export function registerIpcHandlers(): void {
 
   ipcMain.handle('workspace:default-branch', async (_event, repoRoot: string) => {
     try {
-      const branch = workspaceManager.getDefaultBranch(repoRoot)
+      const branch = await workspaceManager.getDefaultBranch(repoRoot)
       return { ok: true, data: branch }
     } catch (error) {
       logIpcError('workspace:default-branch', error)

@@ -194,6 +194,7 @@ interface DetailDrawerProps {
   scrollRequest?: { target: 'last-user-message' | 'last-assistant-message' | 'bottom'; seq: number } | null
   onClose: () => void
   onSendMessage?: (text: string, attachments?: Array<{ mime: string; dataUrl: string; filename?: string }>) => void
+  initialPromptDraft?: { text: string; attachments?: Array<{ id?: string; mime: string; dataUrl: string; filename?: string }> }
   onApprove?: () => void
   onApproveAlways?: () => void
   onDeny?: () => void
@@ -246,6 +247,7 @@ export const DetailDrawer = memo(function DetailDrawer({
   scrollRequest,
   onClose,
   onSendMessage,
+  initialPromptDraft,
   onApprove,
   onApproveAlways,
   onDeny,
@@ -357,7 +359,7 @@ export const DetailDrawer = memo(function DetailDrawer({
   }, [agent.id])
   const {
     attachments, isDragOver, fileInputRef,
-    removeAttachment, clearAttachments,
+    removeAttachment, clearAttachments, restoreAttachments,
     handlePaste, handleDragOver, handleDragEnter, handleDragLeave, handleDrop, handleFileInputChange
   } = useImageAttachments()
   const transcriptScrollRef = useRef<HTMLDivElement>(null)
@@ -1166,6 +1168,23 @@ export const DetailDrawer = memo(function DetailDrawer({
           onStartFreshSession={onStartFreshSession}
           onDismissError={onDismissError}
         />
+        {initialPromptDraft && (
+          <div className="flex items-center gap-2 px-3 py-2 text-xs text-kumo-subtle">
+            <button
+              type="button"
+              disabled={!!inputText || attachments.length > 0}
+              className="underline disabled:opacity-50"
+              onClick={() => {
+                setInputText(initialPromptDraft.text)
+                restoreAttachments(initialPromptDraft.attachments ?? [])
+                textareaRef.current?.focus()
+              }}
+            >
+              Restore initial prompt
+            </button>
+            <span>Check the transcript before sending again. OpenCode may have received the original prompt.</span>
+          </div>
+        )}
 
         {/* Input row: text input left, action buttons + send right */}
         <div
@@ -2224,12 +2243,14 @@ export const MessageBubble = memo(function MessageBubble({
 )
 
 const toolStateStyles: Record<string, string> = {
+  pending: 'text-kumo-subtle',
   failed: 'text-kumo-danger',
   completed: 'text-kumo-success',
   running: 'text-kumo-link'
 }
 
 const toolActivityIndicators = {
+  pending: { Icon: CircleNotch, label: 'Preparing' },
   running: { Icon: CircleNotch, label: 'Running' },
   completed: { Icon: Check, label: 'Completed' },
   failed: { Icon: Warning, label: 'Failed' }
@@ -2252,6 +2273,7 @@ function summarizeToolInput(name: string, input: string | undefined): string | u
     const parsed = JSON.parse(input)
     switch (name.toLowerCase()) {
       case 'bash':
+      case 'shell':
         return parsed.command ? `$ ${parsed.command}` : undefined
 
       case 'read': {
